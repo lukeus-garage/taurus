@@ -190,7 +190,16 @@ fn load_agent(path: &Path, tier: AgentTier, borrowed: bool) -> Result<AgentDefin
         path: display.clone(),
         message: format!("could not be read: {e}"),
     })?;
-    let (frontmatter, system_prompt) = parse_agent_md(&text, path)?;
+    let (mut frontmatter, system_prompt) = parse_agent_md(&text, path)?;
+    // GitHub Copilot's `name` is what its picker shows, like "PHP MCP Expert",
+    // and the file names the agent. A name that couldn't be called is read
+    // that way, as long as the file's name can be. Two names that could both
+    // be called and differ are still refused below.
+    if !crate::agent::is_kebab_case(&frontmatter.name) {
+        if let Some(stem) = agent_stem(path).filter(|s| crate::agent::is_kebab_case(s)) {
+            frontmatter.name = stem.to_string();
+        }
+    }
     validate(&frontmatter, &system_prompt, &display)?;
 
     // The stem is authoritative: `spawn_subagent` is called by name, and a file
@@ -362,6 +371,32 @@ mod tests {
             AgentCatalog::discover(&sources(vec![(AgentTier::User, dir.path())]));
         assert!(!catalog.contains("different-name"));
         assert!(problems[0].to_string().contains("rename one to match"));
+    }
+
+    #[test]
+    fn a_name_written_for_people_is_read_as_copilot_does_by_its_file() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("php-mcp-expert.agent.md"),
+            "---\nname: 'PHP MCP Expert'\ndescription: d\n---\nbody",
+        )
+        .unwrap();
+        // A file that can't be called by its name either is still refused.
+        std::fs::write(
+            dir.path().join("CSharpExpert.agent.md"),
+            "---\nname: C# Expert\ndescription: d\n---\nbody",
+        )
+        .unwrap();
+
+        let (catalog, problems) =
+            AgentCatalog::discover(&sources(vec![(AgentTier::User, dir.path())]));
+        assert!(catalog.contains("php-mcp-expert"));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].to_string().contains("kebab-case"),
+            "{}",
+            problems[0]
+        );
     }
 
     #[test]

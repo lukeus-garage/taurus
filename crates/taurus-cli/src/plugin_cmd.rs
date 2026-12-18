@@ -214,7 +214,9 @@ fn print(plugin: &PluginSummary, trusted: bool, refuses: bool) {
     let named = |label: &str, names: &[String]| {
         (!names.is_empty()).then(|| format!("{label}: {}", names.join(", ")))
     };
+    // In the order the app's Plugins drawer gives them.
     parts.extend(named("skills", &plugin.skills));
+    parts.extend(named("commands", &plugin.commands));
     parts.extend(named("agents", &plugin.agents));
     parts.extend(named("MCP servers", &plugin.mcp_servers));
     parts.extend(named("hooks", &plugin.hooks));

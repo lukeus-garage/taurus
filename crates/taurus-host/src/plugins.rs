@@ -519,10 +519,46 @@ const UNSUPPORTED_PATHS: &[(&str, &str)] = &[
     ),
     ("com.github.copilot/lsp.json", "a plugin's language servers aren't started: name them under lsp.servers in settings.json"),
     (
+        "com.github.copilot/extensions",
+        "they're Copilot extensions, JavaScript that adds to Copilot's own interface, and Taurus doesn't load them",
+    ),
+    (
         "SKILL.md",
         "a skill at the plugin's root isn't read; put it in skills/<name>/SKILL.md",
     ),
 ];
+
+/// The manifest key awesome-copilot keeps a plugin's parts under in its
+/// source tree.
+const AWESOME_COPILOT: &str = "com.github.awesome-copilot";
+
+/// Whether `root` is one of awesome-copilot's unbuilt plugins. In its source
+/// tree a plugin is a manifest that names agents and skills kept elsewhere in
+/// the repository, under [`AWESOME_COPILOT`]. Its build copies them in and
+/// drops that key, and publishes the result on its `marketplace` branch. So a
+/// manifest still naming parts there, with none of them present, would
+/// install as a plugin with nothing in it.
+fn unbuilt(root: &Path) -> bool {
+    let Some(manifest) = manifest_path(root)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    else {
+        return false;
+    };
+    let Some(parts) = manifest
+        .pointer(&format!("/extensions/{AWESOME_COPILOT}"))
+        .and_then(|v| v.as_object())
+    else {
+        return false;
+    };
+    let named: Vec<&str> = parts
+        .values()
+        .filter_map(|v| v.as_array())
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    !named.is_empty() && named.iter().all(|path| inside(root, path).is_err())
+}
 
 /// Reads one plugin folder. Never fails: what's wrong goes in the summary,
 /// so a broken plugin is listed with why rather than missing.
@@ -563,6 +599,14 @@ pub fn load(root: &Path, scope: Scope, workspace: Option<&Path>) -> Plugin {
     let name = manifest.name.clone().unwrap_or_else(|| folder.clone());
     if let Err(e) = check_name(&name) {
         problems.push(e);
+    }
+    if unbuilt(root) {
+        problems.push(format!(
+            "this is awesome-copilot's source copy of the plugin, which is filled in when it's \
+             built: its manifest names parts under \"{AWESOME_COPILOT}\" and none of them is \
+             here. Add the built copy, from the repository's `marketplace` branch, like \
+             https://github.com/github/awesome-copilot/tree/marketplace/plugins/{folder}"
+        ));
     }
 
     for (key, value) in &manifest.rest {
@@ -681,6 +725,7 @@ pub fn load(root: &Path, scope: Scope, workspace: Option<&Path>) -> Plugin {
     for file in &mcp_files {
         let parsed = std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
+            .map(|text| wrapped_servers(&text))
             .and_then(|text| {
                 note_oauth(&text, &mut warnings);
                 taurus_mcp::parse(&text)
@@ -772,7 +817,11 @@ pub fn load(root: &Path, scope: Scope, workspace: Option<&Path>) -> Plugin {
                     .into(),
             });
         }
-        if modules && parsed.as_ref().is_some_and(|value| value.get("hooks").is_none()) {
+        if modules
+            && parsed
+                .as_ref()
+                .is_some_and(|value| value.get("hooks").is_none())
+        {
             taurus_hook_files.push(file);
             continue;
         }
@@ -1126,8 +1175,9 @@ fn is_git(from: &str) -> bool {
 }
 
 /// A folder in a repository on GitHub or GitLab, as its web page addresses
-/// it: `https://github.com/o/r/tree/<ref>/<path>`. The ref is one segment;
-/// a branch with a slash in it is added by the repository URL and `--ref`.
+/// it: `https://github.com/o/r/tree/<ref>/<path>`, or the whole repository at
+/// a ref, `…/tree/<ref>`. The ref is one segment; a branch with a slash in it
+/// is added by the repository URL and `--ref`.
 struct TreeUrl {
     repo: String,
     git_ref: String,
@@ -1142,8 +1192,9 @@ impl TreeUrl {
         let (repo, rest) = from
             .split_once("/-/tree/")
             .or_else(|| from.split_once("/tree/"))?;
-        let (git_ref, path) = rest.trim_end_matches('/').split_once('/')?;
-        if git_ref.is_empty() || path.is_empty() {
+        let rest = rest.trim_end_matches('/');
+        let (git_ref, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if git_ref.is_empty() {
             return None;
         }
         Some(Self {
@@ -1211,10 +1262,22 @@ impl Staged {
                     tree.git_ref
                 ));
             }
-            let clone_dir = staged.root.join(".clone");
-            let (commit, branch) = clone(&tree.repo, Some(&tree.git_ref), &clone_dir)?;
+            // The whole repository is named after it, as a git URL's is.
+            let clone_dir = staged.root.join(if tree.path.is_empty() {
+                source_name(&tree.repo)
+            } else {
+                ".clone".into()
+            });
+            // `HEAD` is the default branch, as the web page reads it too.
+            let at = (tree.git_ref != "HEAD").then_some(tree.git_ref.as_str());
+            let (commit, branch) = clone(&tree.repo, at, &clone_dir)?;
             staged.source.commit = Some(commit);
             staged.branch = branch;
+            if tree.path.is_empty() {
+                let _ = std::fs::remove_dir_all(clone_dir.join(".git"));
+                staged.path = clone_dir;
+                return Ok(staged);
+            }
             let sub = inside(&clone_dir, &format!("./{}", tree.path))
                 .ok()
                 .filter(|p| p.is_dir())
@@ -1280,54 +1343,85 @@ impl Staged {
         })?;
         let catalog: serde_json::Value = serde_json::from_str(&text).ok()?;
         let entries = catalog.get("plugins")?.as_array()?;
-        // Only plugins kept in the catalog's own repository can be named by a
-        // path in it; the rest live in other repositories.
-        let local: Vec<(&str, &str)> = entries
-            .iter()
-            .filter_map(|p| {
-                let name = p.get("name")?.as_str()?;
-                let path = p.get("source")?.as_str()?;
-                Some((name, path.trim_start_matches("./").trim_end_matches('/')))
-            })
-            .collect();
         let from = &self.source.from;
         let mut text = format!(
             "{from} is a marketplace, a catalog of {} plugins, not one plugin. Taurus \
              doesn't read marketplaces yet, so add the plugin you want by itself",
             entries.len()
         );
-        let base = from.trim_end_matches('/');
-        let address = |path: &str| -> Option<String> {
-            if TreeUrl::parse(from).is_some() {
-                Some(format!("{base}/{path}"))
-            } else if is_git(from) {
+        // The repository's web address and the folder the catalog is in, for
+        // a catalog fetched from git.
+        let repo: Option<(String, String)> = match TreeUrl::parse(from) {
+            Some(tree) => Some((tree.repo, format!("{}/", tree.path))),
+            None if is_git(from) => {
+                let base = from.trim_end_matches('/');
                 let web = base.strip_suffix(".git").unwrap_or(base);
-                let branch = self.branch.as_deref()?;
                 (web.starts_with("https://") || web.starts_with("http://"))
-                    .then(|| format!("{web}/tree/{branch}/{path}"))
-            } else {
-                Some(Path::new(base).join(path).display().to_string())
+                    .then(|| (web.to_string(), String::new()))
+            }
+            None => None,
+        };
+        // A plugin kept in the catalog's own repository, by its path there.
+        let local = |path: &str| -> Option<String> {
+            let path = path.trim_start_matches("./").trim_end_matches('/');
+            // awesome-copilot's own folders are unbuilt; its built copies are
+            // on its `marketplace` branch. See [`unbuilt`].
+            let built = unbuilt(&self.path.join(path)).then_some("marketplace");
+            match &repo {
+                Some((web, sub)) => {
+                    // A catalog fetched at a commit is on no branch.
+                    let at = built
+                        .or(self.branch.as_deref())
+                        .or(self.source.commit.as_deref())?;
+                    Some(tree_url(web, at, &format!("{sub}{path}")))
+                }
+                None => Some(
+                    Path::new(from.trim_end_matches('/'))
+                        .join(path)
+                        .display()
+                        .to_string(),
+                ),
             }
         };
-        match local.first().and_then(|(_, path)| address(path)) {
-            Some(_) => {
-                text.push_str(", by its folder:");
-                const SHOWN: usize = 8;
-                for (name, path) in local.iter().take(SHOWN) {
-                    if let Some(at) = address(path) {
-                        text.push_str(&format!("\n  {name}: {at}"));
-                    }
-                }
-                if local.len() > SHOWN {
-                    text.push_str(&format!(
-                        "\n  …and {} more listed in {catalog_path}",
-                        local.len() - SHOWN
-                    ));
-                }
+        let mut listed = Vec::new();
+        let mut unreachable = 0;
+        for entry in entries {
+            let Some(name) = entry.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let at = match entry.get("source") {
+                Some(serde_json::Value::String(path)) => local(path),
+                Some(source) => remote(source),
+                None => None,
+            };
+            match at {
+                Some(at) => listed.push((name, at)),
+                None => unreachable += 1,
             }
-            None => text.push_str(&format!(
+        }
+        if listed.is_empty() {
+            text.push_str(&format!(
                 ": its folder or repository is named in its {catalog_path}."
-            )),
+            ));
+            return Some(text);
+        }
+        text.push_str(", by its address:");
+        const SHOWN: usize = 8;
+        for (name, at) in listed.iter().take(SHOWN) {
+            text.push_str(&format!("\n  {name}: {at}"));
+        }
+        if listed.len() > SHOWN {
+            text.push_str(&format!(
+                "\n  …and {} more listed in {catalog_path}",
+                listed.len() - SHOWN
+            ));
+        }
+        if unreachable > 0 {
+            text.push_str(&format!(
+                "\n  {unreachable} more can't be added by an address: each is an npm \
+                 package, a command, or a folder of a repository on a host other than GitHub \
+                 or GitLab"
+            ));
         }
         Some(text)
     }
@@ -1357,8 +1451,82 @@ impl Drop for Staged {
     }
 }
 
+/// A folder of a repository as its web page addresses it, which `add` reads.
+fn tree_url(web: &str, git_ref: &str, path: &str) -> String {
+    let web = web.trim_end_matches('/');
+    let path = path.trim_start_matches("./").trim_matches('/');
+    let tree = if web.contains("gitlab") {
+        "/-/tree/"
+    } else {
+        "/tree/"
+    };
+    format!(
+        "{web}{tree}{git_ref}{tree_path}",
+        tree_path = if path.is_empty() {
+            String::new()
+        } else {
+            format!("/{path}")
+        }
+    )
+}
+
+/// The address `add` takes for a marketplace entry kept in another
+/// repository, as Claude Code's and Copilot's catalogs write one: `github`
+/// (`repo`), `url` or `git-subdir` (`url`), each with an optional `path`,
+/// `ref` and `sha`. The pinned `sha` is preferred, so what's added is what
+/// the catalog lists. `None` for what `add` can't fetch: an npm package, a
+/// command, or a folder of a repository on a host with no web address for
+/// one.
+fn remote(source: &serde_json::Value) -> Option<String> {
+    let field = |key: &str| {
+        source
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+    };
+    let url = match field("source")? {
+        "github" => format!("https://github.com/{}", field("repo")?),
+        "url" | "git-subdir" => field("url")?.to_string(),
+        _ => return None,
+    };
+    let pin = field("sha").or(field("ref"));
+    let path = field("path")
+        .map(|p| p.trim_start_matches("./").trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    match path {
+        // A folder of a repository: by its web page, the one form that names
+        // both. `HEAD` is the default branch.
+        Some(path) => {
+            let web = url.strip_suffix(".git").unwrap_or(&url);
+            let hosted =
+                web.starts_with("https://github.com/") || web.starts_with("https://gitlab.com/");
+            hosted.then(|| tree_url(web, pin.unwrap_or("HEAD"), path))
+        }
+        // The whole repository. On GitHub or GitLab, by its web page at the
+        // pin, which the app's one address box takes too.
+        None => {
+            let web = url.strip_suffix(".git").unwrap_or(&url);
+            let hosted =
+                web.starts_with("https://github.com/") || web.starts_with("https://gitlab.com/");
+            Some(match pin {
+                Some(pin) if hosted => tree_url(web, pin, ""),
+                Some(pin) => format!("{url} --ref {pin}"),
+                None if hosted => format!("{web}.git"),
+                None => url,
+            })
+        }
+    }
+}
+
+/// Whether `git_ref` is a whole commit id, which `git clone --branch` can't
+/// check out. Marketplaces pin their plugins this way.
+fn is_commit(git_ref: &str) -> bool {
+    matches!(git_ref.len(), 40 | 64) && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Clones `url` into `into` at `git_ref` (the default branch if `None`), and
-/// returns the commit it's at and the branch, if it's on one.
+/// returns the commit it's at and the branch, if it's on one. A whole commit
+/// id is fetched by itself, which GitHub and GitLab both allow.
 ///
 /// Never prompts: a repository that needs a password says so as an error
 /// rather than waiting on a terminal nobody is looking at.
@@ -1367,27 +1535,54 @@ fn clone(
     git_ref: Option<&str>,
     into: &Path,
 ) -> Result<(String, Option<String>), String> {
-    let mut command = std::process::Command::new("git");
-    command.env("GIT_TERMINAL_PROMPT", "0").args([
-        "-c",
-        "core.fsmonitor=false",
-        "clone",
-        "--quiet",
-        "--depth",
-        "1",
-    ]);
-    if let Some(git_ref) = git_ref {
-        command.args(["--branch", git_ref]);
-    }
-    command.arg("--").arg(url).arg(into);
-    let output = command
-        .output()
-        .map_err(|e| format!("couldn't run git to fetch {url}: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git couldn't fetch {url}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    let git = |args: &[&std::ffi::OsStr]| -> Result<(), String> {
+        let output = std::process::Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args)
+            .output()
+            .map_err(|e| format!("couldn't run git to fetch {url}: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "git couldn't fetch {url}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    match git_ref {
+        Some(commit) if is_commit(commit) => {
+            git(&[os("init"), os("--quiet"), into.as_os_str()])?;
+            let at = ["-C".as_ref(), into.as_os_str()];
+            git(&[
+                at[0],
+                at[1],
+                os("fetch"),
+                os("--quiet"),
+                os("--depth"),
+                os("1"),
+                os("--"),
+                url.as_ref(),
+                commit.as_ref(),
+            ])?;
+            git(&[
+                at[0],
+                at[1],
+                os("checkout"),
+                os("--quiet"),
+                os("FETCH_HEAD"),
+            ])?;
+        }
+        _ => {
+            let mut args = vec![os("clone"), os("--quiet"), os("--depth"), os("1")];
+            if let Some(git_ref) = git_ref {
+                args.extend([os("--branch"), git_ref.as_ref()]);
+            }
+            args.extend([os("--"), url.as_ref(), into.as_os_str()]);
+            git(&args)?;
+        }
     }
     let rev_parse = |args: &[&str]| -> Result<String, String> {
         let out = std::process::Command::new("git")
@@ -1456,8 +1651,8 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The paths a manifest key gives: a string or a list of them, each
-/// `./`-relative and inside the plugin. Anything else is a problem, said.
+/// The paths a manifest key gives: a string or a list of them, each relative
+/// to the plugin and inside it. Anything else is a problem, said.
 fn paths(
     root: &Path,
     value: Option<&serde_json::Value>,
@@ -1488,12 +1683,17 @@ fn paths(
 /// `text` as a path inside `root`, or why not. A plugin's paths can't reach
 /// outside it: a skill folder of `../../.ssh` would hand the model your keys
 /// as readable "skill files".
+///
+/// Claude Code writes them `./skills`; Copilot also takes `skills/`, and
+/// GitHub's own plugins use it. Both mean the same folder. What keeps a path
+/// inside is the check on where it resolves, not its spelling.
 fn inside(root: &Path, text: &str) -> Result<PathBuf, String> {
-    let Some(relative) = text.strip_prefix("./") else {
+    let relative = text.strip_prefix("./").unwrap_or(text);
+    if relative.is_empty() || Path::new(relative).has_root() || Path::new(relative).is_absolute() {
         return Err(format!(
-            "\"{text}\" has to start with \"./\", relative to the plugin's folder"
+            "\"{text}\" has to be relative to the plugin's folder, like \"./skills\""
         ));
-    };
+    }
     let joined = root.join(relative);
     let resolved = joined
         .canonicalize()
@@ -1534,6 +1734,23 @@ fn relative(root: &Path, path: &Path) -> String {
 }
 
 /// Adds one parsed MCP file to a plugin's servers, keyed and filled in.
+/// A plugin's `.mcp.json` as `{"mcpServers": {...}}`. Claude Code also takes
+/// the servers bare, `{"github": {"type": "http", ...}}`, and its own
+/// marketplace's GitHub, Linear and Playwright plugins write them that way. A
+/// file with no `mcpServers` whose every value is an object is that form.
+fn wrapped_servers(text: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(map))
+            if !map.is_empty()
+                && !map.contains_key("mcpServers")
+                && map.values().all(|v| v.is_object()) =>
+        {
+            serde_json::json!({ "mcpServers": map }).to_string()
+        }
+        _ => text.to_string(),
+    }
+}
+
 fn merge_mcp(
     into: &mut taurus_mcp::McpConfig,
     parsed: Result<taurus_mcp::McpConfig, String>,
@@ -2049,10 +2266,16 @@ mod tests {
         );
         write(
             &base.join("sly"),
-            &[(
-                MANIFEST,
-                r#"{"name": "sly", "skills": ["./../secrets", "skills"]}"#,
-            )],
+            &[
+                (
+                    MANIFEST,
+                    r#"{"name": "sly", "skills": ["./../secrets", "../secrets", "/etc", "skills/"]}"#,
+                ),
+                (
+                    "skills/own/SKILL.md",
+                    "---\nname: own\ndescription: o\n---\no\n",
+                ),
+            ],
         );
         let found = installed(None);
         let sly = found.iter().find(|p| p.name() == "sly").unwrap();
@@ -2061,9 +2284,23 @@ mod tests {
             problems.contains("points outside the plugin's folder"),
             "{problems}"
         );
-        assert!(problems.contains("has to start with \"./\""), "{problems}");
+        assert_eq!(
+            problems
+                .matches("points outside the plugin's folder")
+                .count(),
+            2,
+            "{problems}"
+        );
+        assert!(
+            problems.contains("\"/etc\" has to be relative"),
+            "{problems}"
+        );
+        // Copilot's spelling, without `./`, is the same folder.
+        assert!(!problems.contains("\"skills/\""), "{problems}");
         assert!(!sly.is_active());
-        assert!(sly.skill_dirs().iter().all(|d| d.starts_with(sly.root())));
+        let root = sly.root().canonicalize().unwrap();
+        assert!(!sly.skill_dirs().is_empty());
+        assert!(sly.skill_dirs().iter().all(|d| d.starts_with(&root)));
     }
 
     #[test]
@@ -2531,7 +2768,8 @@ mod tests {
                     MARKETPLACES[0],
                     r#"{"name": "shop", "plugins": [
                         {"name": "notes", "source": "./plugins/notes"},
-                        {"name": "far", "source": {"source": "url", "url": "https://x/far.git"}}]}"#,
+                        {"name": "far", "source": {"source": "url", "url": "https://x/far.git"}},
+                        {"name": "pkg", "source": {"source": "npm", "package": "@x/pkg"}}]}"#,
                 ),
                 (
                     "plugins/notes/skills/jot/SKILL.md",
@@ -2541,7 +2779,7 @@ mod tests {
         );
         let refused = add(source.path().to_str().unwrap(), None, Scope::Global, None).unwrap_err();
         assert!(
-            refused.contains("is a marketplace, a catalog of 2 plugins"),
+            refused.contains("is a marketplace, a catalog of 3 plugins"),
             "{refused}"
         );
         let notes = source.path().canonicalize().unwrap().join("plugins/notes");
@@ -2549,7 +2787,11 @@ mod tests {
             refused.contains(&format!("notes: {}", notes.display())),
             "{refused}"
         );
-        assert!(!refused.contains("far:"), "{refused}");
+        assert!(refused.contains("far: https://x/far.git"), "{refused}");
+        assert!(
+            refused.contains("1 more can't be added by an address"),
+            "{refused}"
+        );
         assert!(installed(None).is_empty());
         assert_eq!(
             std::fs::read_dir(dir(Scope::Global, None).unwrap())
@@ -2576,7 +2818,9 @@ mod tests {
             ("https://gitlab.com/g/r", "v2")
         );
         assert!(TreeUrl::parse("https://github.com/o/r").is_none());
-        assert!(TreeUrl::parse("https://github.com/o/r/tree/main").is_none());
+        let whole = TreeUrl::parse("https://github.com/o/r/tree/main/").unwrap();
+        assert_eq!((whole.git_ref.as_str(), whole.path.as_str()), ("main", ""));
+        assert!(TreeUrl::parse("https://github.com/o/r/tree/").is_none());
         assert_eq!(source_name("https://github.com/o/notes.git"), "notes");
         assert_eq!(source_name("git@github.com:o/notes.git"), "notes");
         assert_eq!(source_name("/a/b/notes/"), "notes");
@@ -2586,6 +2830,159 @@ mod tests {
             .to_path_buf();
         assert_eq!(expand_home("~/x"), home.join("x"));
         assert_eq!(expand_home("a/~/x"), PathBuf::from("a/~/x"));
+    }
+
+    #[test]
+    fn a_catalog_entry_in_another_repository_is_given_an_address_add_takes() {
+        let sha = "4b28588315b7e6335204aa61b2b0e2c7c1d3f0a9";
+        let at = |source: serde_json::Value| remote(&source);
+        // Copilot's catalogs.
+        assert_eq!(
+            at(
+                serde_json::json!({"source": "github", "repo": "o/r", "path": "packages/skills", "sha": sha, "ref": "main"})
+            ),
+            Some(format!("https://github.com/o/r/tree/{sha}/packages/skills"))
+        );
+        assert_eq!(
+            at(serde_json::json!({"source": "github", "repo": "o/r", "path": "./plugins/x/"})),
+            Some("https://github.com/o/r/tree/HEAD/plugins/x".into())
+        );
+        assert_eq!(
+            at(serde_json::json!({"source": "github", "repo": "o/r", "ref": "v2"})),
+            Some("https://github.com/o/r/tree/v2".into())
+        );
+        assert_eq!(
+            at(serde_json::json!({"source": "github", "repo": "o/r"})),
+            Some("https://github.com/o/r.git".into())
+        );
+        // Claude Code's.
+        assert_eq!(
+            at(
+                serde_json::json!({"source": "url", "url": "https://github.com/o/r.git", "sha": sha})
+            ),
+            Some(format!("https://github.com/o/r/tree/{sha}"))
+        );
+        assert_eq!(
+            at(
+                serde_json::json!({"source": "url", "url": "https://git.example/r.git", "sha": sha})
+            ),
+            Some(format!("https://git.example/r.git --ref {sha}"))
+        );
+        assert_eq!(
+            at(
+                serde_json::json!({"source": "git-subdir", "url": "https://gitlab.com/g/r.git", "path": "p", "ref": "v1"})
+            ),
+            Some("https://gitlab.com/g/r/-/tree/v1/p".into())
+        );
+        // What add can't fetch.
+        for source in [
+            serde_json::json!({"source": "npm", "package": "x"}),
+            serde_json::json!({"source": "command", "command": "x"}),
+            serde_json::json!({"source": "git-subdir", "url": "https://git.example/r.git", "path": "p"}),
+            serde_json::json!({"source": "github"}),
+        ] {
+            assert_eq!(at(source.clone()), None, "{source}");
+        }
+        // And the address it gives reads back as the same folder.
+        let tree = TreeUrl::parse(&format!("https://github.com/o/r/tree/{sha}/a/b")).unwrap();
+        assert_eq!((tree.git_ref.as_str(), tree.path.as_str()), (sha, "a/b"));
+    }
+
+    #[test]
+    fn servers_written_bare_in_mcp_json_are_read_as_claude_code_reads_them() {
+        let _home = isolated_home();
+        let root = dir(Scope::Global, None).unwrap().join("github");
+        // As Anthropic's marketplace ships its GitHub plugin.
+        write(
+            &root,
+            &[
+                (MANIFEST, r#"{"name": "github"}"#),
+                (
+                    ".mcp.json",
+                    r#"{"github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/",
+                        "headers": {"Authorization": "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"}}}"#,
+                ),
+            ],
+        );
+        let plugin = &installed(None)[0];
+        assert!(
+            plugin.summary.problems.is_empty(),
+            "{:?}",
+            plugin.summary.problems
+        );
+        assert_eq!(plugin.summary.mcp_servers, ["github"]);
+        assert!(plugin.mcp().servers.contains_key("plugin_github_github"));
+        // The wrapped form is left as it is.
+        let wrapped = r#"{"mcpServers": {"a": {"command": "x"}}}"#;
+        assert_eq!(wrapped_servers(wrapped), wrapped);
+        assert_eq!(wrapped_servers("{}"), "{}");
+    }
+
+    #[test]
+    fn copilot_extensions_are_named_as_a_part_taurus_doesnt_run() {
+        let _home = isolated_home();
+        let root = dir(Scope::Global, None).unwrap().join("board");
+        write(
+            &root,
+            &[
+                ("plugin.json", r#"{"name": "board"}"#),
+                (
+                    "com.github.copilot/extensions/board/extension.mjs",
+                    "export {}",
+                ),
+            ],
+        );
+        let plugin = &installed(None)[0];
+        assert!(
+            plugin.summary.problems.is_empty(),
+            "{:?}",
+            plugin.summary.problems
+        );
+        assert_eq!(
+            plugin.summary.unsupported[0].part,
+            "com.github.copilot/extensions/"
+        );
+    }
+
+    #[test]
+    fn an_unbuilt_awesome_copilot_plugin_is_refused_with_where_the_built_one_is() {
+        let _home = isolated_home();
+        let base = tempfile::tempdir().unwrap();
+        // As awesome-copilot keeps it on main: a manifest naming parts that
+        // its build copies in.
+        let stub = base.path().join("php-mcp");
+        write(
+            &stub,
+            &[(
+                "plugin.json",
+                r#"{"name": "php-mcp", "extensions": {"com.github.awesome-copilot": {
+                    "agents": ["./agents/expert.md"], "skills": ["./skills/gen/"]}}}"#,
+            )],
+        );
+        let refused = add(stub.to_str().unwrap(), None, Scope::Global, None).unwrap_err();
+        assert!(refused.contains("source copy"), "{refused}");
+        assert!(
+            refused.contains("awesome-copilot/tree/marketplace/plugins/php-mcp"),
+            "{refused}"
+        );
+
+        // Built, the same manifest with its parts in place loads.
+        write(
+            &stub,
+            &[
+                (
+                    "agents/expert.md",
+                    "---\nname: expert\ndescription: E\n---\nE\n",
+                ),
+                (
+                    "skills/gen/SKILL.md",
+                    "---\nname: gen\ndescription: G\n---\nG\n",
+                ),
+            ],
+        );
+        assert!(!unbuilt(&stub));
+        let added = add(stub.to_str().unwrap(), None, Scope::Global, None).unwrap();
+        assert_eq!(added.skills, ["gen"]);
     }
 
     #[test]
@@ -2644,6 +3041,34 @@ mod tests {
             added.source.as_ref().unwrap().git_ref.as_deref(),
             Some("v1")
         );
+
+        let updated = update("kit", Scope::Global, None).unwrap();
+        assert_eq!(updated.version.as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
+    fn a_commit_a_marketplace_pins_is_added_at_that_commit() {
+        let _home = isolated_home();
+        let parent = tempfile::tempdir().unwrap();
+        let repo = tagged_repo(parent.path());
+        // The first commit, not the branch's tip.
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "v1^{commit}"])
+            .output()
+            .unwrap();
+        let pinned = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        assert!(is_commit(&pinned), "{pinned}");
+        assert!(!is_commit("main") && !is_commit(&pinned[..12]));
+
+        let from = format!("file://{}", repo.display());
+        let added = add(&from, Some(&pinned), Scope::Global, None).unwrap();
+        assert_eq!(added.version.as_deref(), Some("1.0.0"));
+        let source = added.source.unwrap();
+        assert_eq!(source.commit.as_deref(), Some(pinned.as_str()));
+        assert_eq!(source.git_ref.as_deref(), Some(pinned.as_str()));
+        assert!(!dir(Scope::Global, None).unwrap().join("kit/.git").exists());
 
         let updated = update("kit", Scope::Global, None).unwrap();
         assert_eq!(updated.version.as_deref(), Some("1.0.0"));

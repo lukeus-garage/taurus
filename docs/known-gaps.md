@@ -1272,10 +1272,12 @@ accept a pull request for, and the `limit`s to decisions somebody made.
   counts. A review of a turn is treated the same way. Covering it properly
   needs an event pair of its own, and nothing needs one yet.
 - `backlog` **Plugins come from a folder or a git URL, not a marketplace.** There's no
-  catalog to browse, and Claude Code's `marketplace.json` is only read to say
-  what's in it. A plugin in a subfolder of a repository is added by its GitHub
-  or GitLab `…/tree/<ref>/<path>` address, whose ref has to be one segment;
-  Claude Code's npm and archive sources aren't fetched. See
+  catalog to browse. Claude Code's and Copilot's `marketplace.json` is only
+  read to list what's in it, each entry with an address to add it by. A plugin
+  in a subfolder of a repository is added by its GitHub or GitLab
+  `…/tree/<ref>/<path>` address, whose ref has to be one segment (a branch,
+  a tag or a commit). A folder of a repository on another host can't be
+  addressed, and npm and command sources aren't fetched. See
   [Plugins](configuration.md#plugins).
 - `limit` **Hooks from other agents run with Taurus's rules, not theirs.** A Claude
   Code, Codex or Copilot hook that breaks on a tool call refuses the call,

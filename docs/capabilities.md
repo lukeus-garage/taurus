@@ -703,7 +703,10 @@ frontmatter, plus a markdown body that's the system prompt. So reading them
 costs directories, not a second parser.
 
 Copilot's doubled extension is understood: `reviewer.agent.md` is the agent
-`reviewer`, not one called `reviewer.agent`. Frontmatter keys Taurus doesn't
+`reviewer`, not one called `reviewer.agent`. So is its `name`, which is often
+a display name like `Code Reviewer`. A name that couldn't be called is read
+as Copilot reads it, and the agent is named by its file. Two callable names
+that differ are still refused. Frontmatter keys Taurus doesn't
 have are ignored, not honored. A `tools:` list in their spelling is read as
 Taurus's tools: `Read, Glob, Grep` is `read_file`, `glob` and `grep`, and
 Copilot's `view` is `read_file` and `list_dir`. A name with no Taurus
