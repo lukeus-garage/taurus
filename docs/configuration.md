@@ -837,7 +837,7 @@ my-plugin/
   .claude-plugin/plugin.json   name, version, description, component paths
   skills/<skill>/SKILL.md
   agents/<agent>.md
-  .mcp.json                    {"mcpServers": {...}}
+  .mcp.json                    {"mcpServers": {...}}, or the servers bare
   hooks/hooks.json             Taurus's hook format, or Claude Code's
 ```
 
@@ -852,7 +852,9 @@ manifest in this order and reads the first it finds:
 
 Copilot's other places are read too: `hooks.json` at the plugin's root,
 `com.github.copilot/hooks/hooks.json`, agents in `com.github.copilot/agents/`,
-and agent files named `<agent>.agent.md`.
+and agent files named `<agent>.agent.md`. A Copilot agent's `name` is often
+written for people, like `PHP MCP Expert`. Copilot calls the agent by its
+file, and so does Taurus: `php-mcp-expert.agent.md` is `php-mcp-expert`.
 
 Only `name` is required in the manifest, and the manifest itself is optional:
 a folder without one is named after itself. A name is lowercase letters,
@@ -867,6 +869,7 @@ Plugins live in `~/.taurus/plugins/` (yours) and a project's
 taurus plugin add ~/code/ops-plugin            # copied in
 taurus plugin add https://github.com/acme/ops-plugin.git --ref v1.2
 taurus plugin add https://github.com/acme/plugins/tree/main/plugins/ops   # one folder of a repository
+taurus plugin add https://github.com/acme/ops-plugin/tree/<commit>   # a repository at a whole commit id
 taurus plugin add ../ops-plugin --project      # into this project
 taurus plugin list                             # what each brings, and whether it's on
 taurus plugin disable ops                      # or enable; --project for this project's settings
@@ -885,9 +888,29 @@ be shared, since the folder is a plugin any client that reads Claude Code's
 layout can load.
 
 A plugin with no `.claude-plugin/plugin.json` is named after the folder or
-repository it came from. Hand `add` a marketplace (a repository with
-`.claude-plugin/marketplace.json`, like Claude Code's own) and it installs
-nothing, but lists the plugins in it with the address to add each one by.
+repository it came from.
+
+**A marketplace is listed, not installed.** Hand `add` a repository with
+Claude Code's `.claude-plugin/marketplace.json` or Copilot's
+`.github/plugin/marketplace.json` and it installs nothing. It lists the
+plugins in the catalog instead, each with an address `add` takes. A plugin in
+another repository is listed by its GitHub or GitLab web address at the
+commit the catalog pins, or at its `ref` if it pins none: `…/tree/<commit>`
+for a whole repository, `…/tree/<commit>/<path>` for a folder. `…/tree/HEAD/…`
+is the default branch. That covers Claude Code's `github`, `url` and
+`git-subdir` sources and Copilot's `github` ones. npm packages and commands
+can't be fetched, and the listing counts them.
+
+A `--ref`, or the ref in a `…/tree/` address, can be a whole commit id as well
+as a branch or tag. A plugin added at a commit stays there, `update`
+included, because a commit can't move.
+
+**awesome-copilot's own folders are unbuilt.** On its `main` branch each
+plugin is a manifest naming agents and skills kept elsewhere in the
+repository. Its build copies them in and publishes the result on its
+`marketplace` branch, which is what Copilot installs. Added from `main`, one
+is refused with the address of its built copy, and a listing of the
+marketplace points there too.
 
 In the desktop app it's **Plugins** in the rail, which does the same.
 
@@ -983,8 +1006,9 @@ server's command, args, env, URL and headers, and in a hook's command and
 args. A hook in another agent's format also gets them as environment
 variables. Its shell expands them there, so a folder name with a space or a
 `$` in it stays one path.
-Component paths in the manifest start with `./` and can't leave the plugin's
-folder.
+Component paths in the manifest are relative to the plugin's folder and
+can't leave it. Claude Code writes them `./skills`; Copilot also takes
+`skills/`, and both are read.
 
 **What isn't run.** Some parts of Claude Code's format have nothing in Taurus
 to run them. Each is listed on the plugin by name, with why, rather than
@@ -998,11 +1022,16 @@ skipped in silence:
   still name a program in it by path.
 - A plugin's own `settings.json`, `userConfig` (so `${user_config.…}` stays
   unfilled), and `dependencies`.
-- Codex apps (`apps`, `.app.json`), and Copilot's rules and LSP servers.
+- Codex apps (`apps`, `.app.json`), and Copilot's rules, LSP servers and
+  extensions (`com.github.copilot/extensions/`, JavaScript that adds to
+  Copilot's own interface).
 - Any hook event or hook type with nothing here to run it. See below.
 
 Two things the real plugins Claude Code ships turned up:
 
+- `.mcp.json` with its servers bare, without the `mcpServers` key around
+  them. Claude Code takes either, and its GitHub, Linear and Playwright
+  plugins are written that way. Taurus reads both in a plugin.
 - An MCP server with an empty `url` is a placeholder Claude Code fills in from
   its own connectors. It isn't started, and the plugin says so.
 - A server that names its own `oauth` client. Its `clientId` and
